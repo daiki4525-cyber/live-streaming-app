@@ -1,7 +1,12 @@
 /**
  * @fileoverview YouTube Data API v3 との連携。
- * search.list で配信中・配信予定の動画IDを取得し、videos.list で詳細を取得する。
+ * チャンネルのアップロード再生リスト(playlistItems.list)から最新の動画IDを取得し、
+ * videos.list で詳細を取得して、配信中・配信予定のものだけを返す。
  * 結果は youtubeCache に3分間キャッシュする。
+ *
+ * ※ search.list は使わない。search.list は2026年6月以降、専用の利用枠(既定で1日100回)で
+ *   数えられるため、定期同期で使うとすぐに上限に達する。
+ *   この方式なら1チャンネルあたり1回の取得で2ユニット(playlistItems 1 + videos 1)で済む。
  */
 
 /**
@@ -30,20 +35,37 @@ export interface LiveVideo {
 
 import { youtubeCache, TTL } from "./youtubeCache";
 
+const API_BASE = "https://www.googleapis.com/youtube/v3";
+
+/** アップロード再生リストから取得する動画の件数(videos.list の1回の上限と同じ50件) */
+const RECENT_UPLOADS_LIMIT = 50;
+
+/**
+ * 配信中(1) → 配信予定(2) → その他(0) の順に並べるための比較関数。
+ * ※ isLive の数値の大小(b.isLive - a.isLive)で並べると配信予定が先になるため、順位を明示する。
+ * @param {LiveVideo} a
+ * @param {LiveVideo} b
+ * @returns {number} 並び順の比較結果
+ */
+function byLiveStatus(a: LiveVideo, b: LiveVideo): number {
+  const rank = (v: LiveVideo) => (v.isLive === 1 ? 0 : v.isLive === 2 ? 1 : 2);
+  return rank(a) - rank(b);
+}
+
 /**
  * 指定チャンネルIDの配信中・配信予定の動画一覧を取得する。
  *
- * YouTube Search APIで"live"/"upcoming"のvideoIdを並列取得し、
- * 重複除去したのちVideos APIで詳細情報をまとめて取得する。
- * 結果はキャッシュ(TTL.LIVE_LIST)し、次回以降はキャッシュヒットすれば
- * APIを叩かずに返す。
+ * 1. チャンネルのアップロード再生リストから最新50件の動画IDを取得(1ユニット)
+ * 2. videos.list で詳細をまとめて取得(1ユニット)
+ * 3. 配信中(1)・配信予定(2)のものだけに絞り込む
  *
- * @param channelId - 対象のYouTubeチャンネルID
- * @returns 配信中→配信予定の順にソートされたLiveVideo配列
- * @throws YOUTUBE_API_KEY が未設定の場合
+ * 結果はキャッシュ(TTL.LIVE_LIST)し、キャッシュが有効な間はAPIを呼ばずに返す。
+ *
+ * @param {string} channelId - 対象のYouTubeチャンネルID
+ * @returns {Promise<LiveVideo[]>} 配信中→配信予定の順にソートされたLiveVideo配列
+ * @throws {Error} YOUTUBE_API_KEY が未設定の場合
  */
-  export async function getLiveFromChannel(channelId: string): Promise<LiveVideo[]> {
-  console.log("[youtube] API_KEY:", process.env.YOUTUBE_API_KEY?.slice(0, 8) + "...");
+export async function getLiveFromChannel(channelId: string): Promise<LiveVideo[]> {
   const API_KEY = process.env.YOUTUBE_API_KEY;
   const cacheKey = `live_list:${channelId}`;
   const cached = youtubeCache.get<LiveVideo[]>(cacheKey);
@@ -56,73 +78,106 @@ import { youtubeCache, TTL } from "./youtubeCache";
     throw new Error("YOUTUBE_API_KEY が設定されていません");
   }
 
-  // live と upcoming を並列で取得
-  const [liveIds, upcomingIds] = await Promise.all([
-    searchVideoIds(channelId, "live", API_KEY),
-    searchVideoIds(channelId, "upcoming", API_KEY),
-  ]);
+  const uploadsPlaylistId = await getUploadsPlaylistId(channelId, API_KEY);
+  if (!uploadsPlaylistId) return [];
 
-  // 重複を除いてマージ
-  const allIds = [...new Set([...liveIds, ...upcomingIds])];
-  if (allIds.length === 0) return [];
-
-  // Step2: videos API で詳細情報を取得（一度に50件まで）
-  const results: LiveVideo[] = [];
-  const CHUNK = 50;
-  for (let i = 0; i < allIds.length; i += CHUNK) {
-    const chunk = allIds.slice(i, i + CHUNK);
-    const videos = await fetchVideoDetails(chunk, API_KEY);
-    results.push(...videos);
+  const videoIds = await fetchRecentUploadIds(uploadsPlaylistId, API_KEY);
+  if (videoIds.length === 0) {
+    youtubeCache.set(cacheKey, [], TTL.LIVE_LIST);
+    return [];
   }
+
+  const videos = await fetchVideoDetails(videoIds, API_KEY);
+  const results = videos
+    .filter((v) => v.isLive !== 0)
+    .sort(byLiveStatus);
 
   youtubeCache.set(cacheKey, results, TTL.LIVE_LIST);
   console.log(`[cache] SET ${cacheKey} (${results.length}件, TTL:3分)`);
 
-
-  return results.sort((a, b) => b.isLive - a.isLive);
+  return results;
 }
 
 /**
- * YouTube Search APIを叩き、指定チャンネル・イベント種別(live/upcoming)の
- * videoIdリストを取得する。APIエラー時は例外を投げず空配列を返す。
+ * チャンネルのアップロード再生リストIDを返す。
  *
- * @param {string} channelId - 対象のYouTubeチャンネルID
- * @param {"live"|"upcoming"} eventType - 配信中(live) / 配信予定(upcoming)
+ * 通常のチャンネルID("UC"で始まる)は、先頭を"UU"に置き換えたものがアップロード再生リストIDになるため、
+ * APIを呼ばずに求める。それ以外の形式の場合のみ channels.list(1ユニット)で取得し、1時間キャッシュする。
+ *
+ * @param {string} channelId - YouTubeチャンネルID
  * @param {string} apiKey - YouTube Data APIキー
- * @returns {Promise<string[]>} videoIdの配列(最大50件)
+ * @returns {Promise<string | null>} アップロード再生リストID。取得できなければ null
  */
-async function searchVideoIds(
-  channelId: string,
-  eventType: "live" | "upcoming",
-  apiKey: string
-): Promise<string[]> {
+async function getUploadsPlaylistId(channelId: string, apiKey: string): Promise<string | null> {
+  if (channelId.startsWith("UC")) {
+    return "UU" + channelId.slice(2);
+  }
+
+  const cacheKey = `uploads_playlist:${channelId}`;
+  const cached = youtubeCache.get<string>(cacheKey);
+  if (cached) return cached;
+
   const url =
-    `https://www.googleapis.com/youtube/v3/search` +
-    `?part=id` +
-    `&type=video` +
-    `&channelId=${channelId}` +
-    `&eventType=${eventType}` +
-    `&maxResults=50` +
+    `${API_BASE}/channels` +
+    `?part=contentDetails` +
+    `&id=${encodeURIComponent(channelId)}` +
     `&key=${apiKey}`;
 
   const res = await fetch(url);
   if (!res.ok) {
-    console.error(`[youtube] Search API エラー(${eventType}): ${res.status}`);
+    console.error(`[youtube] Channels API エラー(${channelId}): ${res.status}`);
+    return null;
+  }
+
+  const data = await res.json();
+  const playlistId: string | undefined =
+    data.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+  if (!playlistId) {
+    console.error(`[youtube] アップロード再生リストが見つかりません(${channelId})`);
+    return null;
+  }
+
+  youtubeCache.set(cacheKey, playlistId, TTL.CHANNEL_INFO);
+  return playlistId;
+}
+
+/**
+ * アップロード再生リストから、新しい順に最大50件の動画IDを取得する(playlistItems.list:1ユニット)。
+ * 配信中・配信予定の枠もアップロード再生リストに含まれる。
+ * APIエラー時(動画が1本もないチャンネルの404を含む)は例外を投げず空配列を返す。
+ *
+ * @param {string} playlistId - アップロード再生リストID
+ * @param {string} apiKey - YouTube Data APIキー
+ * @returns {Promise<string[]>} 動画IDの配列
+ */
+async function fetchRecentUploadIds(playlistId: string, apiKey: string): Promise<string[]> {
+  const url =
+    `${API_BASE}/playlistItems` +
+    `?part=contentDetails` +
+    `&playlistId=${encodeURIComponent(playlistId)}` +
+    `&maxResults=${RECENT_UPLOADS_LIMIT}` +
+    `&key=${apiKey}`;
+
+  const res = await fetch(url);
+  if (!res.ok) {
+    console.error(`[youtube] PlaylistItems API エラー(${playlistId}): ${res.status}`);
     return [];
   }
 
   const data = await res.json();
-  return (data.items ?? []).map((item: any) => item.id.videoId).filter(Boolean);
+  return (data.items ?? [])
+    .map((item: any) => item.contentDetails?.videoId)
+    .filter(Boolean);
 }
 
 /**
  * YouTube Videos APIを叩き、videoIdリストから詳細情報(タイトル・配信状況等)を
- * 取得してLiveVideo[]に整形する。APIエラー時は空配列を返す。
+ * 取得してLiveVideo[]に整形する(videos.list:1ユニット)。APIエラー時は空配列を返す。
  *
- * isLiveの判定基準:
- * - actualStartTimeがあり、actualEndTimeが無い → 配信中(1)
- * - actualStartTimeが無く、scheduledStartTimeがある → 配信予定(2)
- * - それ以外(終了済み or 通常動画) → 0
+ * isLiveの判定には snippet.liveBroadcastContent を使う:
+ * - "live" → 配信中(1)
+ * - "upcoming" → 配信予定(2)
+ * - "none"(終了済みの配信・通常動画) → 0
  *
  * @param {string[]} videoIds - 詳細を取得するvideoId(最大50件)
  * @param {string} apiKey - YouTube Data APIキー
@@ -133,7 +188,7 @@ async function fetchVideoDetails(
   apiKey: string
 ): Promise<LiveVideo[]> {
   const url =
-    `https://www.googleapis.com/youtube/v3/videos` +
+    `${API_BASE}/videos` +
     `?part=snippet,liveStreamingDetails` +
     `&id=${videoIds.join(",")}` +
     `&key=${apiKey}`;
@@ -148,15 +203,9 @@ async function fetchVideoDetails(
 
   return (data.items ?? []).map((video: any): LiveVideo => {
     const liveDetails = video.liveStreamingDetails || {};
-    let status: 0 | 1 | 2 = 0;
-
-    if (liveDetails.actualStartTime && !liveDetails.actualEndTime) {
-      status = 1; // 配信中
-    } else if (!liveDetails.actualStartTime && liveDetails.scheduledStartTime) {
-      status = 2; // 配信予定
-    } else {
-      status = 0; // 終了 or 通常動画
-    }
+    const broadcast = video.snippet?.liveBroadcastContent;
+    const status: 0 | 1 | 2 =
+      broadcast === "live" ? 1 : broadcast === "upcoming" ? 2 : 0;
 
     return {
       videoId: video.id,
@@ -179,8 +228,8 @@ async function fetchVideoDetails(
  * 一部チャンネルの取得に失敗しても(Promise.allSettled)、
  * 成功分だけを返しエラーはログに出すのみで処理を止めない。
  *
- * @param channelIds - 対象チャンネルIDの配列
- * @returns 配信中→配信予定→終了の順にソートされたLiveVideo配列
+ * @param {string[]} channelIds - 対象チャンネルIDの配列
+ * @returns {Promise<LiveVideo[]>} 配信中→配信予定の順にソートされたLiveVideo配列
  */
 export async function getLiveFromChannels(
   channelIds: string[]
@@ -198,6 +247,6 @@ export async function getLiveFromChannels(
     }
   }
 
-  // 配信中 → 配信予定 → 終了 の順にソート
-  return videos.sort((a, b) => b.isLive - a.isLive);
+  // 配信中 → 配信予定 の順にソート
+  return videos.sort(byLiveStatus);
 }

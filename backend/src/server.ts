@@ -48,6 +48,16 @@ initSocket(httpServer);
 
 // ── サーバー起動 ──────────────────────────────
 /**
+ * YouTube同期の間隔(分)を返す。
+ * 環境変数 YOUTUBE_SYNC_INTERVAL_MINUTES が1以上の数値ならその値、それ以外は3分。
+ * @returns {number} 同期間隔(分)
+ */
+function getSyncIntervalMinutes(): number {
+  const value = Number(process.env.YOUTUBE_SYNC_INTERVAL_MINUTES);
+  return Number.isFinite(value) && value >= 1 ? value : 3;
+}
+
+/**
  * 待ち受けポート番号(環境変数 PORT、未設定なら 3001)
  */
 const PORT = process.env.PORT ?? 3001;
@@ -57,7 +67,10 @@ const PORT = process.env.PORT ?? 3001;
  * 起動後の処理:
  * - USE_MOCK=true の場合はYouTube同期をスキップする
  * - YOUTUBE_CHANNEL_IDS(カンマ区切り)が未設定の場合もスキップする
- * - それ以外は即時に1回同期し、以降3分ごとに syncYouTubeStreams を実行する
+ * - それ以外は即時に1回同期し、以降 YOUTUBE_SYNC_INTERVAL_MINUTES 分ごと(既定3分)に syncYouTubeStreams を実行する
+ *
+ * YouTube APIの利用量は「チャンネル数 × 2ユニット × 1日の同期回数」。
+ * 例: 3分間隔なら1チャンネルあたり1日約960ユニット(無料枠は1日10,000ユニット)。
  */
 httpServer.listen(PORT, async () => {
   console.log(`Server running on port ${PORT}`);
@@ -74,10 +87,11 @@ httpServer.listen(PORT, async () => {
     return;
   }
 
-  console.log(`[sync] 対象チャンネル数: ${channelIds.length}`);
+  const intervalMinutes = getSyncIntervalMinutes();
+  console.log(`[sync] 対象チャンネル数: ${channelIds.length} / 同期間隔: ${intervalMinutes}分`);
   await syncYouTubeStreams(channelIds);
 
-  setInterval(() => syncYouTubeStreams(channelIds), 3 * 60 * 1000);
+  setInterval(() => syncYouTubeStreams(channelIds), intervalMinutes * 60 * 1000);
 });
 
 export default app;
